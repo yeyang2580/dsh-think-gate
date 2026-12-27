@@ -1,0 +1,6 @@
+- insert:
+    - id: think-gate
+      name: 'dsh-think-gate'
+      config:
+        minutes: 5
+        stepGapSeconds: 30
