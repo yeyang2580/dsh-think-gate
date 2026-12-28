@@ -54,6 +54,22 @@ function sessionAllowed(sid, setting) {
 
 // 只从「真人刚发的消息」里识别触发词：剥掉 system-reminder 后匹配「自主思考 N 分钟」。
 // 返回最后一条匹配的真人消息 { min, key, text }，找不到返回 null。
+// 中文数字解析（支持 一~三十、两），用于「自主思考三分钟/十五分钟」
+function parseMinToken(tok) {
+  if (!tok) return null;
+  if (/^\d+$/.test(tok)) return Number(tok);
+  const map = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+  if (map[tok] !== undefined) return map[tok];
+  if (tok.includes('十')) {
+    const [a, b] = tok.split('十');
+    const tens = a ? (map[a] || 0) : 1;
+    const ones = b ? (map[b] || 0) : 0;
+    const v = tens * 10 + ones;
+    return v > 0 ? v : null;
+  }
+  return null;
+}
+
 function latestTrigger(messages) {
   if (!Array.isArray(messages)) return null;
   let lastReal = null;
@@ -69,9 +85,9 @@ function latestTrigger(messages) {
     lastReal = { key: String(m.id || `${text.length}:${text.slice(0, 60)}`), text };
   }
   if (!lastReal) return null;
-  const mt = lastReal.text.match(/自主思考\s*([0-9]{1,2})?\s*分钟/);
+  const mt = lastReal.text.match(/自主思考\s*([0-9]{1,2}|[一二两三四五六七八九十]{1,3})?\s*分钟/);
   if (mt) {
-    const n = Number(mt[1]);
+    const n = parseMinToken(mt[1]);
     hit = { ...lastReal, min: Number.isFinite(n) && n > 0 ? Math.min(MAX_MIN, n) : null };
   }
   return { lastReal, hit };
@@ -88,6 +104,8 @@ export function apply(ctx, config = {}) {
 
   // sid → { until, min, lastStepAt, rounds, key }
   const live = new Map();
+  // 已触发过的消息 key（防同一条触发指令被重复投递时反复重开思考；新消息有新 id 不受影响）
+  const usedKeys = new Set();
 
   ctx.on('agent/pre-step', async (payload, next) => {
     try {
@@ -106,9 +124,12 @@ export function apply(ctx, config = {}) {
         return next();
       }
 
-      if (hit && (!cur || cur.key !== hit.key)) {
-        const min = hit.min || s.min;
-        live.set(sid, { until: Date.now() + min * 60 * 1000, min, lastStepAt: 0, rounds: 0, key: hit.key });
+      const freshHit = (hit && !usedKeys.has(hit.key)) ? hit : null;
+      if (freshHit && (!cur || cur.key !== freshHit.key)) {
+        const min = freshHit.min || s.min;
+        usedKeys.add(freshHit.key);
+        if (usedKeys.size > 60) usedKeys.delete(usedKeys.values().next().value);
+        live.set(sid, { until: Date.now() + min * 60 * 1000, min, lastStepAt: 0, rounds: 0, key: freshHit.key });
         log(`触发：自主思考 ${min} 分钟（${sid.slice(-8)}），第一跳立刻开始`);
       }
 
