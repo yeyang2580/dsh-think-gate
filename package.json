@@ -1,6 +1,6 @@
 {
   "name": "dsh-think-gate",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Timed deliberation gate for DeepSeek Harness: keep the model in multi-step real thinking (notes/tools + pacing) for N minutes before letting it answer. 定时分段思考门：让模型先多步真思考 N 分钟再正式回答。",
   "license": "MIT",
   "type": "module",

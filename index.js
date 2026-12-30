@@ -1,4 +1,4 @@
-// dsh-think-gate —— 分段真思考的「思考闸门」（社区通用版 v1.0）
+// dsh-think-gate —— 分段真思考的「思考闸门」（社区通用版 v1.2）
 //
 // 一句话原理：对方说一句「自主思考 N 分钟」后，插件不马上让模型收尾回答，
 // 而是在接下来 N 分钟里按「每跳间隔」逐段放行模型推理（每段之间注入提示让它继续
@@ -6,10 +6,17 @@
 // 跟「单纯调大 reasoning_effort」不同：多步 agent 回合允许它中途调用工具翻资料，
 // 带着新线索继续想，而不是在同一个 thinking 块里原地打转。
 //
+// v1.2 两项关键修复：
+//  1. 入队阶段（agent/inbox/spliced）即锁定计时，让第一轮 assemble 就带上【自主思考中】提示，
+//     避免「第一轮看不到提示直接秒答、第二轮计时却已扣秒」。
+//  2. 挂 agent/turn-stopping：模型某一跳只输出纯文本（零工具调用）想提前结束回合时，
+//     只要计时未满就用 agent.steer 自动拉回继续思考，直到真满 N 分钟。
+//
 // 跨平台：不依赖任何写死的 /sdcard 或特定会话 ID；开关文件默认放在 ~/.dsh/think-gate.json。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 const MAX_MIN = 30;
 const BJ_OFFSET = 8 * 3600e3;
@@ -52,8 +59,6 @@ function sessionAllowed(sid, setting) {
   return setting.sessions.some((part) => part && sid.includes(part));
 }
 
-// 只从「真人刚发的消息」里识别触发词：剥掉 system-reminder 后匹配「自主思考 N 分钟」。
-// 返回最后一条匹配的真人消息 { min, key, text }，找不到返回 null。
 // 中文数字解析（支持 一~三十、两），用于「自主思考三分钟/十五分钟」
 function parseMinToken(tok) {
   if (!tok) return null;
@@ -70,42 +75,86 @@ function parseMinToken(tok) {
   return null;
 }
 
+function matchTriggerText(rawText) {
+  const text = String(rawText || '')
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+  if (!text) return null;
+  const mt = text.match(/自主思考\s*([0-9]{1,2}|[一二两三四五六七八九十]{1,3})?\s*分钟/);
+  if (!mt) return null;
+  const n = parseMinToken(mt[1]);
+  return { min: Number.isFinite(n) && n > 0 ? Math.min(MAX_MIN, n) : null };
+}
+
+// 只从「真人刚发的消息」里识别触发词：只看最新一条 source.kind 为 user 的消息。
+// 插件注入的 user-role 消息（如 steer 续跑、关联提醒）source.kind 非 'user'，一律跳过。
 function latestTrigger(messages) {
   if (!Array.isArray(messages)) return null;
   let lastReal = null;
-  let hit = null;
-  for (const m of messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
     if (m?.role !== 'user') continue;
-    const kind = m?.source?.kind || 'user';
-    if (kind !== 'user') continue; // 跳过插件注入的 user-role 消息（如关联提醒）
+    if ((m?.source?.kind || 'user') !== 'user') continue;
     const text = (Array.isArray(m.content) ? m.content : [])
-      .map((p) => (typeof p === 'string' ? p : (p?.text || ''))).join('')
-      .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
-    if (!text) continue;
+      .map((p) => (typeof p === 'string' ? p : (p?.text || ''))).join('');
+    if (!text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim()) continue;
     lastReal = { key: String(m.id || `${text.length}:${text.slice(0, 60)}`), text };
+    break;
   }
-  if (!lastReal) return null;
-  const mt = lastReal.text.match(/自主思考\s*([0-9]{1,2}|[一二两三四五六七八九十]{1,3})?\s*分钟/);
-  if (mt) {
-    const n = parseMinToken(mt[1]);
-    hit = { ...lastReal, min: Number.isFinite(n) && n > 0 ? Math.min(MAX_MIN, n) : null };
-  }
-  return { lastReal, hit };
+  const hit = lastReal ? matchTriggerText(lastReal.text) : null;
+  return { lastReal, hit: hit ? { ...lastReal, ...hit } : null };
 }
 
 export function apply(ctx, config = {}) {
   const switchFile = config.switchFile || defaultSwitchFile();
   const logFile = process.env.THINK_GATE_LOG || path.join(os.tmpdir(), 'dsh-think-gate.log');
   const stepGapMs = Math.max(5, Number(config.stepGapSeconds ?? 30)) * 1000;
+  const rescueOnEarlyStop = config.rescueOnEarlyStop !== false;
   const log = (m) => {
     try { fs.appendFileSync(logFile, `[${bjNow()}] ${m}\n`); } catch {}
   };
-  log(`插件已加载（社区通用版 v1.0）：开关文件 ${switchFile}`);
+  log(`插件已加载（社区通用版 v1.2）：开关文件 ${switchFile}`);
 
   // sid → { until, min, lastStepAt, rounds, key }
   const live = new Map();
-  // 已触发过的消息 key（防同一条触发指令被重复投递时反复重开思考；新消息有新 id 不受影响）
+  // 已触发过的消息 key（防同一条触发指令被重复投递或 pre-step 重复识别而重开计时）
   const usedKeys = new Set();
+  const seenInboxIds = new Set();
+
+  function activate(sid, hit, s, via) {
+    if (usedKeys.has(hit.key)) return false;
+    usedKeys.add(hit.key);
+    if (usedKeys.size > 100) usedKeys.delete(usedKeys.values().next().value);
+    const min = hit.min || s.min;
+    live.set(sid, { until: Date.now() + min * 60 * 1000, min, lastStepAt: 0, rounds: 0, key: hit.key });
+    log(`${via}：自主思考 ${min} 分钟（${sid.slice(-8)}），计时已启动`);
+    return true;
+  }
+
+  // 提前触发（入队阶段，早于当轮 systemPrompt assemble）：保证第一轮提示词就带【自主思考中】
+  ctx.on('session/event', (session, ev) => {
+    try {
+      if (ev?.type !== 'agent/inbox/spliced' || !Array.isArray(ev.data?.inserted) || !ev.data.inserted.length) return;
+      const sid = String(session?.id || '');
+      const s = readSetting(switchFile, config);
+      if (!s.on || !sessionAllowed(sid, s)) return;
+      for (const m of ev.data.inserted) {
+        if (m?.role !== 'user' || (m?.source?.kind || 'user') !== 'user') continue;
+        const id = String(m.id || '');
+        if (id && seenInboxIds.has(id)) continue;
+        if (id) {
+          seenInboxIds.add(id);
+          if (seenInboxIds.size > 200) seenInboxIds.delete(seenInboxIds.values().next().value);
+        }
+        const text = (Array.isArray(m.content) ? m.content : []).map((x) => (typeof x === 'string' ? x : (x?.text || ''))).join('');
+        const mt = matchTriggerText(text);
+        if (!mt) continue;
+        const key = id || `${text.length}:${text.slice(0, 40)}`;
+        const cur = live.get(sid);
+        if (cur && cur.key === key) continue;
+        activate(sid, { key, min: mt.min }, s, '提前触发（inbox 入队）');
+      }
+    } catch {}
+  });
 
   ctx.on('agent/pre-step', async (payload, next) => {
     try {
@@ -117,7 +166,7 @@ export function apply(ctx, config = {}) {
       const { lastReal, hit } = latestTrigger(msgs) || {};
       const cur = live.get(sid);
 
-      // 老大在思考途中又发了一句新的非触发指令（例如「算了直接回我」）→ 结束思考、去答新话
+      // 对方在思考途中又发了一句新的非触发指令（例如「算了直接回我」）→ 结束思考、去答新话
       if (cur && lastReal && cur.key !== lastReal.key) {
         live.delete(sid);
         log(`收到新消息（非触发指令），提前结束思考：${sid.slice(-8)}`);
@@ -126,11 +175,7 @@ export function apply(ctx, config = {}) {
 
       const freshHit = (hit && !usedKeys.has(hit.key)) ? hit : null;
       if (freshHit && (!cur || cur.key !== freshHit.key)) {
-        const min = freshHit.min || s.min;
-        usedKeys.add(freshHit.key);
-        if (usedKeys.size > 60) usedKeys.delete(usedKeys.values().next().value);
-        live.set(sid, { until: Date.now() + min * 60 * 1000, min, lastStepAt: 0, rounds: 0, key: freshHit.key });
-        log(`触发：自主思考 ${min} 分钟（${sid.slice(-8)}），第一跳立刻开始`);
+        activate(sid, freshHit, s, '触发');
       }
 
       const st = live.get(sid);
@@ -160,6 +205,36 @@ export function apply(ctx, config = {}) {
     }
   });
 
+  // 防「只输出纯文本 → 零工具调用 → 宿主直接结束回合」导致几十秒提前收摊：
+  // 在回合关闭边界检查计时，未满则用 agent.steer 注入一条续跑提醒把模型拉回工具循环。
+  // 续跑消息 source.kind 用 'dsh-think-gate'（非 'user'），不会触发中途打断或二次触发。
+  ctx.on('agent/turn-stopping', async (payload) => {
+    try {
+      if (!rescueOnEarlyStop) return;
+      const s = readSetting(switchFile, config);
+      const ag = payload?.agent;
+      const sid = String(ag?.session?.id || '');
+      if (!s.on || !sessionAllowed(sid, s)) return;
+      const st = live.get(sid);
+      if (!st) return;
+      const now = Date.now();
+      if (now >= st.until) return;
+      const leftSec = Math.ceil((st.until - now) / 1000);
+      ag.steer(Object.freeze({
+        id: randomUUID(),
+        role: 'user',
+        content: [{
+          type: 'text',
+          text: `【系统提醒】（后台自动续跑，不是对方说的话）自主思考时间还没到（还剩约 ${leftSec} 秒）。刚才那一跳没有调用工具，回合差点提前结束。请继续调用你可用的记忆、笔记、搜索或文件工具继续查证、反驳自己的想法或整理笔记（每一跳尽量都带工具调用，不要只输出纯文本），等【自主思考中】提示消失后再正式回复对方。`,
+        }],
+        source: { kind: 'dsh-think-gate' },
+      }));
+      log(`拦截提前收摊（turn=${payload?.turn}）：还剩 ${leftSec} 秒，已 steer 拉回继续思考`);
+    } catch (e) {
+      log('turn-stopping 出错：' + String(e?.message || e).slice(0, 120));
+    }
+  });
+
   // 思考进行期间注入提示；结束（live 里没有有效状态）立刻不注入，模型自然开始正式回答
   try {
     ctx.inject(['systemPrompt'], (child) => {
@@ -177,7 +252,7 @@ export function apply(ctx, config = {}) {
           return `【自主思考中 · 还剩 ${sec} 秒】\n` +
             `对方刚让你先自己想一想，还没到正式回话的时候。\n` +
             `请把刚才的思路往深处再推一步：去翻你能用的记忆、笔记、搜索或文件工具找线索，或者对照已有上下文自我反驳、补充遗漏。想到值得记住的点也可以顺手写进你的笔记。\n` +
-            `这一跳请优先调用工具继续查证或整理想法，不要急着输出给对方的最终答复；等这段【自主思考中】不再出现，再正式回答对方。`;
+            `这一跳请务必调用工具继续查证或整理想法，不要只输出纯文本（只输出纯文本会被系统自动拉回继续思考）；等这段【自主思考中】不再出现，再正式回答对方。`;
         },
       }));
     });
